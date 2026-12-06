@@ -1,0 +1,73 @@
+# ACE-Step 1.5 music generation (acestep.cpp's ace-server) on the Vulkan backend,
+# for lt-zach's Radeon 890M (Strix Point iGPU). szzl's ai.* commands talk to it.
+#
+# Why this exists: acestep.cpp publishes no container image, only source and
+# build scripts. Vulkan (Mesa's RADV) is the backend that needs neither ROCm nor
+# /dev/kfd on an iGPU, so the image is a plain cmake build with -DGGML_VULKAN=ON
+# on Fedora (for a current Mesa), plus the `hf` CLI that its models.sh uses to
+# fetch the GGUF weights into the mounted /models volume on first start.
+ARG FEDORA_IMAGE=registry.fedoraproject.org/fedora:45
+
+# ---- build: ace-server and friends, statically linked against ggml ----
+FROM ${FEDORA_IMAGE} AS build
+
+# Pin the acestep.cpp commit; bump it (and rebuild) to update.
+ARG ACESTEP_REF=973517be024ff8b6bbd50e0adc9e308ab2ed71b3
+
+# vulkan-headers, vulkan-loader-devel and spirv-headers-devel for ggml-vulkan,
+# glslc to compile its shaders.
+RUN set -eux && \
+    dnf install -y --setopt=install_weak_deps=False \
+        gcc-c++ cmake git vulkan-headers vulkan-loader-devel spirv-headers-devel glslc && \
+    dnf clean all && \
+    rm -rf /var/cache/dnf
+
+RUN set -eux && \
+    git clone https://github.com/ServeurpersoCom/acestep.cpp.git /src && \
+    git -C /src checkout "${ACESTEP_REF}" && \
+    git -C /src submodule update --init --recursive
+
+# BUILD_SHARED_LIBS=OFF keeps ggml inside the binaries, so the runtime stage
+# copies two files instead of chasing .so paths.
+RUN set -eux && \
+    cmake -S /src -B /src/build -DGGML_VULKAN=ON -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release && \
+    cmake --build /src/build --config Release -j "$(nproc)" && \
+    mkdir -p /out && \
+    cp /src/build/ace-server /src/models.sh /out/
+
+# ---- runtime ----
+FROM ${FEDORA_IMAGE}
+
+# mesa-vulkan-drivers provides RADV; vulkan-loader the libvulkan.so.1 ggml opens.
+RUN set -eux && \
+    dnf install -y --setopt=install_weak_deps=False \
+        mesa-vulkan-drivers vulkan-loader libgomp libstdc++ python3 && \
+    dnf clean all && \
+    rm -rf /var/cache/dnf
+
+# The `hf` CLI for models.sh, in its own venv (pinned in requirements.txt).
+COPY requirements.txt /opt/hf/requirements.txt
+RUN set -eux && \
+    python3 -m venv /opt/hf && \
+    /opt/hf/bin/pip install --no-cache-dir -r /opt/hf/requirements.txt && \
+    /opt/hf/bin/hf version
+
+COPY --from=build /out/ace-server /out/models.sh /opt/acestep/
+COPY ace-step-start /usr/local/bin/ace-step-start
+
+# models.sh downloads into ./models: point that at the volume.
+RUN ln -s /models /opt/acestep/models && chmod 0755 /usr/local/bin/ace-step-start
+
+ENV PATH=/opt/hf/bin:${PATH}
+# keep the hf cache on the volume rather than in the container's layer
+ENV HF_HOME=/models/.hf
+
+# Mesa also exposes llvmpipe (software) as a Vulkan device; pin the real GPU so
+# ace-server never lands on it and runs at CPU speed while reporting "Vulkan".
+ENV GGML_VK_VISIBLE_DEVICES=0
+
+# ace-server's own server.sh uses 8085 (8080, its built-in default, is nginx's here).
+EXPOSE 8085
+VOLUME /models
+
+ENTRYPOINT ["/usr/local/bin/ace-step-start"]
