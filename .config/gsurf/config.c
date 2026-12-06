@@ -44,6 +44,7 @@ static const char *SENSIBLE_MODULES_YAML =
 "  chromebar:\n"
 "    enabled: true\n"
 "    key_focus: \"Ctrl+l\"\n"
+"    mode_indicator: false\n" /* the wmux status line shows the mode */
 "  search_engines:\n"
 "    enabled: true\n"
 "    default: lr\n"
@@ -132,6 +133,7 @@ static const char *SENSIBLE_MODULES_YAML =
  */
 "  wmux:\n"
 "    enabled: true\n"
+"    new_tab: solo\n" /* Ctrl+t shows the new tab alone; panes stay */
 "    prefix: \"C-b\"\n"
 "    prefix_timeout: 0\n"
 "    repeat_time: 500\n"
