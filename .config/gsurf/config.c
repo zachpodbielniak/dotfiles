@@ -41,6 +41,16 @@ static const char *SENSIBLE_MODULES_YAML =
 "    hint_bg: \"#ffd700\"\n"
 "    hint_fg: \"#000000\"\n"
 "    hint_font_size: 24\n" /* 18pt = 24 CSS pixels. */
+/*
+ * The minibuffer (gsurf 0.7, docs/minibuffer.org): the which-key echo
+ * area of a half-typed key sequence and the find-file / switch-buffer /
+ * M-x prompts, as GTK widgets at the bottom of the window. A gsurf older
+ * than 0.7 has no such module and skips this block.
+ */
+"  minibuffer:\n"
+"    enabled: true\n"
+"    max_rows: 12\n"
+"    columns: 4\n"
 "  chromebar:\n"
 "    enabled: true\n"
 "    key_focus: \"Ctrl+l\"\n"
@@ -208,7 +218,7 @@ static const char *SENSIBLE_MODULES_YAML =
 "    file: \"~/.local/share/gsurf/bookmarks\"\n"
 "    dmenu_cmd: \"dmenu -l 20 -i\"\n"
 "    key_add: \"Ctrl+d\"\n"
-"    key_open: \"Ctrl+Shift+d\"\n"
+"    key_open: \"Ctrl+Shift+b\"\n" /* Ctrl+Shift+d is the dev-extras toggle */
 "  playexternal:\n"
 "    enabled: true\n"
 "    command: \"mpv --\"\n"
@@ -308,6 +318,23 @@ gsurf_config_init(void)
 	gsurf_config_set_keybind(config, "Ctrl+0",       GSURF_ACTION_ZOOM_RESET);
 	gsurf_config_set_keybind(config, "F11",          GSURF_ACTION_TOGGLE_FULLSCREEN);
 	gsurf_config_set_keybind(config, "Ctrl+q",       GSURF_ACTION_QUIT);
+
+	/* ===== Keymap profile (gsurf 0.7, docs/keymap.org) =====
+	 * doom: evil navigation from `modal`, Emacs chords everywhere (C-x C-f
+	 * find-file, C-x b switch-buffer, C-x C-s save-page, C-x C-p print to
+	 * PDF, C-x C-P print, M-x), SPC leader and SPC m local leader (M-SPC
+	 * and M-SPC m while typing). wmux keeps C-b and C-h/j/k/l. Switch at
+	 * run time with `gsurfctl keymap NAME` or SPC t k. */
+#if GSURF_CHECK_VERSION(0, 7, 0)
+	gsurf_config_set_keymap_profile(config, "doom");
+	config->which_key_delay = 0;      /* list the next keys at once */
+	/* A SPC m binding for one site only (local leader), e.g.:
+	 * gsurf_keymap_manager_bind_site(gsurf_keymap_manager_get_default(), "doom",
+	 *     "(^|\\.)github\\.com$", "p", "open https://github.com/pulls", NULL);
+	 * and a leader binding everywhere:
+	 * gsurf_keymap_manager_bind(gsurf_keymap_manager_get_default(), "doom",
+	 *     "leader", "o g", "open https://gitlab.com", NULL); */
+#endif
 
 	/* ===== Mousebinds ===== */
 	gsurf_config_set_mousebind(config, "Button8",      GSURF_ACTION_BACK);
