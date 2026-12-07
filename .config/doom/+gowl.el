@@ -81,7 +81,27 @@
              :unmatched drop
              :log t
              :map ((KEY_A . (button middle))
-                   (KEY_B . (action focus-client "title:World of Warcraft*"))))))
+                   (KEY_B . (action focus-client "title:World of Warcraft*"))))
+            ("tartarus-stick"
+             :match (:id "1532:02eb" :type gamepad)
+             :grab t
+             :map ((dpad-up . (key KEY_W))
+                   (dpad-left . (key KEY_Q))
+                   (dpad-right . (key KEY_E))
+                   (dpad-down . (key KEY_S))))))
+    ;; Razer Tartarus V2 Pro thumbstick.  Synapse 4 never stores the stick's
+    ;; key binds onboard: the keypad's interface 0 is an xpad "Generic X-Box
+    ;; pad" that reports the stick as a hat (ABS_HAT0X/HAT0Y).  libinput
+    ;; ignores joysticks, so gowl reads the hat and types W/Q/E/S instead.
+    ;; :grab hides the fake pad from games so they do not see both.
+    (cmacs-gowl-input-remap-define
+     "tartarus-stick"
+     :match '(:id "1532:02eb" :type gamepad)
+     :grab t
+     :map '((dpad-up . (key KEY_W))
+            (dpad-left . (key KEY_Q))
+            (dpad-right . (key KEY_E))
+            (dpad-down . (key KEY_S))))
     (cmacs-gowl-input-remap-define
      "wow-pedals"
      :match '(:id "3553:b001" :type keyboard)
