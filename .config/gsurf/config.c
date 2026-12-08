@@ -180,6 +180,23 @@ static const char *SENSIBLE_MODULES_YAML =
 "      M-d: select-layout main-vertical\n"
 "    repeatable: [H, J, K, L]\n"
 "    root_bindings: {}\n"
+/*
+ * session: reopen the tabs (with their containers and the wmux windows /
+ * panes above) at the next start. Each running gsurf gets its own slot
+ * file (session-0.yaml for the first, session-1.yaml for a second one
+ * open alongside, ...); a crashed gsurf frees its slot for the next
+ * start. Saves on every navigation, tab switch, tab close/move and wmux
+ * change, plus every 30 s for in-page URL changes (unchanged sessions are
+ * not rewritten). Kiosk/PWA windows never touch it. Ctrl+Shift+s is the
+ * javascript toggle below, so the save key is Ctrl+Alt+s.
+ */
+"  session:\n"
+"    enabled: true\n"
+"    auto_restore: true\n"
+"    file: \"~/.local/share/gsurf/session.yaml\"\n"
+"    slots: true\n"
+"    autosave_interval: 30\n"
+"    key_save: \"Ctrl+Alt+s\"\n"
 "  history:\n"
 "    enabled: true\n"
 "    file: \"~/.local/share/gsurf/history\"\n"
