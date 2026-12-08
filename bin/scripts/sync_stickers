@@ -1,0 +1,465 @@
+#!/bin/bash
+# sync_stickers
+#
+# Pull sticker packs from one or more SOURCES and sync them into one or more
+# TARGETS. Sources download zips into a cache; targets consume those zips.
+#
+#   sources: libresticker  - the *-matrix.zip assets on a libresticker release
+#   targets: gowl          - the gowl sticker library, via `gowl-sticker import`
+#
+# `gowl-sticker import` always makes a NEW collection, so the gowl target keeps
+# a sha256 per zip in its state file and only touches a pack when its zip
+# changed: the old collection(s) whose collection.yaml `source.file` names that
+# zip go to the trash (`gowl-sticker rm`), then the new zip is imported.
+#
+# Adding a source: write `source_<name>_fetch` (print one zip path per line on
+# stdout, chatter on stderr) and append <name> to SOURCES.
+# Adding a target: write `target_<name>_sync <source> <zip>...` and append
+# <name> to TARGETS.
+#
+# Copyright (C) 2026 Zach Podbielniak
+# License: AGPLv3
+
+set -euo pipefail
+shopt -s nullglob
+
+PROG="sync_stickers"
+
+# Registered sources and targets, in the order they run.
+SOURCES=(libresticker)
+TARGETS=(gowl)
+
+# Forgejo/Gitea API root of the libresticker repository.
+LIBRESTICKER_REPO_API="${SYNC_STICKERS_LIBRESTICKER_API:-https://git.mcgoaty.com/api/v1/repos/ben/libresticker}"
+
+CACHE_DIR="${SYNC_STICKERS_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME}/.cache}/sync_stickers}"
+STATE_DIR="${SYNC_STICKERS_STATE_DIR:-${XDG_STATE_HOME:-${HOME}/.local/state}/sync_stickers}"
+GOWL_STICKER="${GOWL_STICKER:-gowl-sticker}"
+
+# Options, set by parse_args.
+OPT_SOURCES=()
+OPT_TARGETS=()
+OPT_PACKS=()
+OPT_RELEASE="latest"
+OPT_FORCE=0
+OPT_DRY_RUN=0
+OPT_GOWL_DIR=""
+
+# ----------------------------------------------------------------------------
+# Output helpers: colour on a terminal unless NO_COLOR is set.
+# ----------------------------------------------------------------------------
+
+if [[ -t 2 && -z "${NO_COLOR:-}" ]]
+then
+	C_RED=$'\e[31m'
+	C_GREEN=$'\e[32m'
+	C_YELLOW=$'\e[33m'
+	C_DIM=$'\e[2m'
+	C_OFF=$'\e[0m'
+else
+	C_RED=""
+	C_GREEN=""
+	C_YELLOW=""
+	C_DIM=""
+	C_OFF=""
+fi
+
+info () {
+	printf '%s%s:%s %s\n' "${C_DIM}" "${PROG}" "${C_OFF}" "$*" >&2
+}
+
+ok () {
+	printf '%s%s:%s %s\n' "${C_GREEN}" "${PROG}" "${C_OFF}" "$*" >&2
+}
+
+warn () {
+	printf '%s%s:%s %s\n' "${C_YELLOW}" "${PROG}" "${C_OFF}" "$*" >&2
+}
+
+die () {
+	printf '%s%s:%s %s\n' "${C_RED}" "${PROG}" "${C_OFF}" "$*" >&2
+	exit 1
+}
+
+usage () {
+	cat <<-EOF
+	${PROG} - sync sticker packs from sources into sticker libraries
+
+	Usage:
+	    ${PROG} [OPTIONS]
+
+	Options:
+	    -s, --source NAME    only this source (repeatable; default: all)
+	    -t, --target NAME    only this target (repeatable; default: all)
+	    -p, --pack NAME      only this pack, e.g. wonton-lawyer (repeatable)
+	    -r, --release TAG    libresticker release tag (default: latest)
+	    -d, --dir DIR        gowl sticker library (default: \$GOWL_STICKER_DIR,
+	                         else \$XDG_DATA_HOME/gowl/stickers)
+	    -f, --force          re-import packs even when unchanged
+	    -n, --dry-run        download and compare, but change nothing
+	    -l, --list           list sources and targets
+	    -h, --help           this text
+	        --license        the license
+
+	Sources: ${SOURCES[*]}
+	Targets: ${TARGETS[*]}
+
+	A changed pack replaces its old gowl collection: the old one goes to the
+	trash, so tags and favourites set on it are not carried over.
+
+	Environment:
+	    SYNC_STICKERS_LIBRESTICKER_API  libresticker repo API root
+	                                    (default ${LIBRESTICKER_REPO_API})
+	    SYNC_STICKERS_CACHE_DIR         downloads (default ${CACHE_DIR})
+	    SYNC_STICKERS_STATE_DIR         sync state (default ${STATE_DIR})
+	    GOWL_STICKER                    gowl-sticker program
+	    NO_COLOR                        disable colour
+
+	Examples:
+	    ${PROG}
+	    ${PROG} --dry-run
+	    ${PROG} -p wonton-lawyer -p robin
+	    ${PROG} --source libresticker --target gowl --release v0.6.9
+	    ${PROG} --force --dir ~/tmp/stickers
+	EOF
+}
+
+show_license () {
+	cat <<-'EOF'
+	sync_stickers - Copyright (C) 2026 Zach Podbielniak
+
+	This program is free software: you can redistribute it and/or modify
+	it under the terms of the GNU Affero General Public License as published by
+	the Free Software Foundation, either version 3 of the License, or
+	(at your option) any later version.
+
+	This program is distributed in the hope that it will be useful,
+	but WITHOUT ANY WARRANTY; without even the implied warranty of
+	MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+	GNU Affero General Public License for more details.
+
+	You should have received a copy of the GNU Affero General Public License
+	along with this program.  If not, see <https://www.gnu.org/licenses/>.
+	EOF
+}
+
+# in_list <needle> <item>... : true when needle is one of the items.
+in_list () {
+	local needle="${1}"
+	shift
+	local item
+	for item in "$@"
+	do
+		[[ "${item}" == "${needle}" ]] && return 0
+	done
+	return 1
+}
+
+need_cmd () {
+	local cmd
+	for cmd in "$@"
+	do
+		command -v "${cmd}" >/dev/null 2>&1 || die "missing required command: ${cmd}"
+	done
+}
+
+# ----------------------------------------------------------------------------
+# Source: libresticker
+#
+# Asks the forge API for the release (latest or --release TAG), keeps the
+# *-matrix.zip assets (filtered by --pack), and downloads each into
+# CACHE_DIR/libresticker/<tag>/. A cached file of the right size is reused.
+# Prints the zip paths on stdout.
+# ----------------------------------------------------------------------------
+
+source_libresticker_fetch () {
+	need_cmd curl yq
+
+	local url
+	if [[ "${OPT_RELEASE}" == "latest" ]]
+	then
+		url="${LIBRESTICKER_REPO_API}/releases/latest"
+	else
+		url="${LIBRESTICKER_REPO_API}/releases/tags/${OPT_RELEASE}"
+	fi
+
+	local release
+	release="$(curl -fsSL --retry 3 "${url}")" || die "libresticker: cannot read release from ${url}"
+
+	local tag
+	tag="$(yq -p json '.tag_name' <<<"${release}")"
+	[[ -n "${tag}" && "${tag}" != "null" ]] || die "libresticker: no tag_name in ${url}"
+	info "libresticker: release ${tag}"
+
+	# One "name<TAB>size<TAB>url" line per Matrix pack asset.
+	local assets
+	assets="$(yq -p json -o tsv \
+		'[.assets[] | select(.name | test("-matrix\\.zip$")) | [.name, .size, .browser_download_url]] | .[]' \
+		<<<"${release}")"
+	[[ -n "${assets}" ]] || die "libresticker: release ${tag} has no *-matrix.zip assets"
+
+	local dir="${CACHE_DIR}/libresticker/${tag}"
+	mkdir -p "${dir}"
+
+	local name size dl file have
+	while IFS=$'\t' read -r name size dl
+	do
+		# --pack filters on the name without the -matrix.zip suffix.
+		if (( ${#OPT_PACKS[@]} > 0 )) && ! in_list "${name%-matrix.zip}" "${OPT_PACKS[@]}"
+		then
+			continue
+		fi
+
+		file="${dir}/${name}"
+		have="$(stat -c %s "${file}" 2>/dev/null || echo -1)"
+		if [[ "${have}" != "${size}" ]]
+		then
+			info "libresticker: downloading ${name} (${size} bytes)"
+			if ! curl -fsSL --retry 3 -o "${file}.part" "${dl}"
+			then
+				rm -f "${file}.part"
+				warn "libresticker: download failed: ${dl}"
+				continue
+			fi
+			mv -f "${file}.part" "${file}"
+		fi
+		printf '%s\n' "${file}"
+	done <<<"${assets}"
+}
+
+# ----------------------------------------------------------------------------
+# Target: gowl
+#
+# State lives in STATE_DIR/gowl.yaml:
+#
+#   <source>:
+#     <zip name>:
+#       sha256: ...
+#       collection: <collection id>
+#       synced: <ISO 8601>
+#
+# Per zip:
+#   - no collection imported from it      -> import
+#   - collection exists, sha matches      -> skip
+#   - collection exists, no state for it  -> adopt (record sha, skip); it was
+#                                            probably imported by hand
+#   - collection exists, sha differs      -> trash old, import new
+#   --force imports whenever a collection is missing or replaces it otherwise.
+# ----------------------------------------------------------------------------
+
+gowl_library_root () {
+	if [[ -n "${OPT_GOWL_DIR}" ]]
+	then
+		printf '%s\n' "${OPT_GOWL_DIR}"
+	elif [[ -n "${GOWL_STICKER_DIR:-}" ]]
+	then
+		printf '%s\n' "${GOWL_STICKER_DIR}"
+	else
+		printf '%s\n' "${XDG_DATA_HOME:-${HOME}/.local/share}/gowl/stickers"
+	fi
+}
+
+# gowl_collections_from <root> <zip name> : ids of collections imported from it.
+gowl_collections_from () {
+	local root="${1}"
+	local zip_name="${2}"
+	local yaml src
+	for yaml in "${root}"/*/collection.yaml
+	do
+		src="$(yq '.source.file // ""' "${yaml}" 2>/dev/null || true)"
+		if [[ "${src}" == "${zip_name}" ]]
+		then
+			basename "$(dirname "${yaml}")"
+		fi
+	done
+}
+
+target_gowl_sync () {
+	local source="${1}"
+	shift
+
+	need_cmd "${GOWL_STICKER}" yq sha256sum
+
+	local root
+	root="$(gowl_library_root)"
+	local -a gs=("${GOWL_STICKER}" --dir "${root}")
+
+	local state="${STATE_DIR}/gowl.yaml"
+	mkdir -p "${STATE_DIR}" "${root}"
+	[[ -f "${state}" ]] || printf '{}\n' >"${state}"
+
+	local zip name sha old_sha col result
+	local -a existing
+	local imported=0 replaced=0 skipped=0 failed=0
+	for zip in "$@"
+	do
+		name="$(basename "${zip}")"
+		sha="$(sha256sum "${zip}" | cut -d' ' -f1)"
+		old_sha="$(SRC="${source}" ZIP="${name}" yq '.[strenv(SRC)][strenv(ZIP)].sha256 // ""' "${state}")"
+		mapfile -t existing < <(gowl_collections_from "${root}" "${name}")
+
+		# Decide what to do with this zip.
+		if (( ${#existing[@]} > 0 && OPT_FORCE == 0 ))
+		then
+			if [[ "${old_sha}" == "${sha}" ]]
+			then
+				info "gowl: ${name} unchanged (${existing[*]})"
+				skipped=$((skipped + 1))
+				continue
+			fi
+			if [[ -z "${old_sha}" ]]
+			then
+				info "gowl: ${name} already in library as ${existing[*]}; adopting"
+				if (( OPT_DRY_RUN == 0 ))
+				then
+					gowl_state_record "${state}" "${source}" "${name}" "${sha}" "${existing[0]}"
+				fi
+				skipped=$((skipped + 1))
+				continue
+			fi
+		fi
+
+		if (( OPT_DRY_RUN ))
+		then
+			if (( ${#existing[@]} > 0 ))
+			then
+				ok "gowl: would replace ${existing[*]} with ${name}"
+			else
+				ok "gowl: would import ${name}"
+			fi
+			continue
+		fi
+
+		# Old collections to the trash first, so the new one gets the
+		# clean collection id rather than a -2 suffix.
+		for col in "${existing[@]}"
+		do
+			info "gowl: trashing old collection ${col}"
+			"${gs[@]}" rm "${col}" >/dev/null || warn "gowl: could not remove ${col}"
+		done
+
+		if ! result="$("${gs[@]}" --json import "${zip}")"
+		then
+			warn "gowl: import failed: ${name}"
+			(( ${#existing[@]} > 0 )) && warn "gowl: the old ${existing[*]} is in the trash"
+			failed=$((failed + 1))
+			continue
+		fi
+		col="$(yq -p json '.[0].collection' <<<"${result}")"
+		gowl_state_record "${state}" "${source}" "${name}" "${sha}" "${col}"
+
+		if (( ${#existing[@]} > 0 ))
+		then
+			ok "gowl: updated ${name} -> ${col} ($(yq -p json '.[0].stickers' <<<"${result}") stickers)"
+			replaced=$((replaced + 1))
+		else
+			ok "gowl: imported ${name} -> ${col} ($(yq -p json '.[0].stickers' <<<"${result}") stickers)"
+			imported=$((imported + 1))
+		fi
+	done
+
+	info "gowl: ${imported} imported, ${replaced} updated, ${skipped} unchanged, ${failed} failed"
+	(( failed == 0 ))
+}
+
+# gowl_state_record <state> <source> <zip name> <sha256> <collection>
+gowl_state_record () {
+	SRC="${2}" ZIP="${3}" SHA="${4}" COL="${5}" NOW="$(date -Iseconds)" \
+		yq -i '.[strenv(SRC)][strenv(ZIP)] = {"sha256": strenv(SHA), "collection": strenv(COL), "synced": strenv(NOW)}' \
+		"${1}"
+}
+
+# ----------------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------------
+
+parse_args () {
+	while (( $# > 0 ))
+	do
+		case "${1}" in
+			-s|--source)
+				[[ $# -ge 2 ]] || die "${1} needs a value"
+				in_list "${2}" "${SOURCES[@]}" || die "unknown source: ${2} (have: ${SOURCES[*]})"
+				OPT_SOURCES+=("${2}")
+				shift 2
+				;;
+			-t|--target)
+				[[ $# -ge 2 ]] || die "${1} needs a value"
+				in_list "${2}" "${TARGETS[@]}" || die "unknown target: ${2} (have: ${TARGETS[*]})"
+				OPT_TARGETS+=("${2}")
+				shift 2
+				;;
+			-p|--pack)
+				[[ $# -ge 2 ]] || die "${1} needs a value"
+				OPT_PACKS+=("${2%-matrix.zip}")
+				shift 2
+				;;
+			-r|--release)
+				[[ $# -ge 2 ]] || die "${1} needs a value"
+				OPT_RELEASE="${2}"
+				shift 2
+				;;
+			-d|--dir)
+				[[ $# -ge 2 ]] || die "${1} needs a value"
+				OPT_GOWL_DIR="${2}"
+				shift 2
+				;;
+			-f|--force)
+				OPT_FORCE=1
+				shift
+				;;
+			-n|--dry-run)
+				OPT_DRY_RUN=1
+				shift
+				;;
+			-l|--list)
+				printf 'sources: %s\ntargets: %s\n' "${SOURCES[*]}" "${TARGETS[*]}"
+				exit 0
+				;;
+			-h|--help)
+				usage
+				exit 0
+				;;
+			--license)
+				show_license
+				exit 0
+				;;
+			*)
+				usage >&2
+				die "unknown argument: ${1}"
+				;;
+		esac
+	done
+
+	(( ${#OPT_SOURCES[@]} > 0 )) || OPT_SOURCES=("${SOURCES[@]}")
+	(( ${#OPT_TARGETS[@]} > 0 )) || OPT_TARGETS=("${TARGETS[@]}")
+}
+
+main () {
+	parse_args "$@"
+
+	local source target out rc=0
+	local -a zips
+	for source in "${OPT_SOURCES[@]}"
+	do
+		# A command substitution, not <(), so a failing source fails the run.
+		if ! out="$("source_${source}_fetch")"
+		then
+			rc=1
+			continue
+		fi
+		mapfile -t zips < <(printf '%s' "${out}" | sed '/^$/d')
+		if (( ${#zips[@]} == 0 ))
+		then
+			warn "${source}: nothing to sync"
+			continue
+		fi
+		for target in "${OPT_TARGETS[@]}"
+		do
+			"target_${target}_sync" "${source}" "${zips[@]}" || rc=1
+		done
+	done
+	return "${rc}"
+}
+
+main "$@"
