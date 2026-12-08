@@ -1,0 +1,285 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# ai-media -- PixelLab (pixel art) and Meshy (3D models) for every agent
+# on this host, with the keys in one place and in no agent's config.
+#
+# The keys live in ${XDG_CONFIG_HOME:-~/.config}/ai-media/<service>.key
+# (0600).  Agents are registered with `ai-media mcp <service>` as a
+# stdio MCP server: this script reads the key at launch and hands it to
+# the server in its environment (Meshy) or a header file (PixelLab's
+# hosted server, bridged by mcp-remote), never in argv, where any user
+# on the machine could read it from the process table.
+
+set -o errexit -o nounset -o pipefail
+
+readonly AI_MEDIA_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/ai-media"
+readonly MESHY_MCP_PKG='@meshy-ai/meshy-mcp-server@0.6.13'
+readonly MCP_REMOTE_PKG='mcp-remote@0.17.2'
+readonly PIXELLAB_MCP_URL='https://api.pixellab.ai/mcp'
+readonly PIXELLAB_BALANCE_URL='https://api.pixellab.ai/v2/balance'
+readonly MESHY_BALANCE_URL='https://api.meshy.ai/openapi/v1/balance'
+
+usage () {
+	cat <<'EOF'
+Usage: ai-media <command> [service]
+
+PixelLab and Meshy for any agent on this host (Claude Code, Codex, Grok...).
+
+Commands:
+  key SERVICE        store SERVICE's key (read with echo off, saved 0600)
+  mcp SERVICE        run SERVICE's MCP server on stdio (what agents launch)
+  balance [SERVICE]  ask the service what is left (free; checks the key)
+  register           add both servers to Claude Code (user scope) and Codex
+  status             which keys are stored and which agents know the servers
+
+Services: pixellab, meshy
+
+Options:
+  -h, --help         this text
+  --license          print the licence
+
+Examples:
+  ai-media key pixellab
+  ai-media key meshy
+  ai-media balance
+  ai-media register
+  claude mcp add -s user meshy -- ai-media mcp meshy
+EOF
+}
+
+print_license () {
+	echo 'ai-media is free software: AGPL-3.0-or-later.'
+	echo 'See <https://www.gnu.org/licenses/agpl-3.0.html>.'
+}
+
+die () {
+	echo "ai-media: $*" >&2
+	exit 1
+}
+
+check_service () {
+	if [[ $# -ne 1 ]]
+	then
+		die 'a service is required: pixellab or meshy'
+	fi
+
+	case "${1}" in
+		pixellab|meshy) ;;
+		*) die "unknown service '${1}' (pixellab or meshy)" ;;
+	esac
+}
+
+key_file () {
+	echo "${AI_MEDIA_DIR}/${1}.key"
+}
+
+# read_key SERVICE -- the stored key, or a refusal naming the remedy
+read_key () {
+	local file
+	file="$(key_file "${1}")"
+
+	if [[ ! -s "${file}" ]]
+	then
+		die "no ${1} key stored; run: ai-media key ${1}"
+	fi
+	tr -d '\r\n' < "${file}"
+}
+
+cmd_key () {
+	check_service "$@"
+
+	local service="${1}"
+	local file
+	local key=''
+	file="$(key_file "${service}")"
+
+	case "${service}" in
+		pixellab) echo 'PixelLab: pixellab.ai -> Account -> API token' >&2 ;;
+		meshy) echo 'Meshy: meshy.ai/developers/keys (msy_..., Pro plan or above)' >&2 ;;
+	esac
+	read -r -s -p 'Key: ' key
+	echo >&2
+	if [[ -z "${key}" ]]
+	then
+		die 'no key was given'
+	fi
+
+	# umask before the write: chmod after it leaves a window where the
+	# file is readable by the group
+	mkdir -p "${AI_MEDIA_DIR}"
+	chmod 0700 "${AI_MEDIA_DIR}"
+	(
+		umask 077
+		printf '%s\n' "${key}" > "${file}.tmp"
+	)
+	mv -f "${file}.tmp" "${file}"
+	echo "Stored in ${file}." >&2
+}
+
+cmd_mcp () {
+	check_service "$@"
+
+	local key
+	key="$(read_key "${1}")"
+
+	case "${1}" in
+		meshy)
+			MESHY_API_KEY="${key}" exec npx -y "${MESHY_MCP_PKG}"
+			;;
+		pixellab)
+			# a header file rather than --header, so the bearer is in
+			# neither argv nor a config.  It stays for the bridge's life
+			# (a reconnect may reread it), in the private tmpfs runtime
+			# directory that logout clears; one path, rewritten each start
+			local runtime_dir="${XDG_RUNTIME_DIR:-}"
+			local header_file
+			if [[ -z "${runtime_dir}" ]]
+			then
+				die 'XDG_RUNTIME_DIR is not set; refusing to write a bearer into /tmp'
+			fi
+			mkdir -p "${runtime_dir}/ai-media"
+			chmod 0700 "${runtime_dir}/ai-media"
+			header_file="${runtime_dir}/ai-media/pixellab.headers"
+			(
+				umask 077
+				printf 'Authorization: Bearer %s\n' "${key}" > "${header_file}"
+			)
+			exec npx -y "${MCP_REMOTE_PKG}" "${PIXELLAB_MCP_URL}" \
+				--transport http-only --header-file "${header_file}"
+			;;
+	esac
+}
+
+# curl_with_key SERVICE URL -- GET URL with the bearer from a header
+# file (curl's -H @file), so it never reaches argv
+curl_with_key () {
+	local key
+	local header_file
+	key="$(read_key "${1}")"
+	header_file="$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/ai-media-curl.XXXXXX")"
+	chmod 0600 "${header_file}"
+	printf 'Authorization: Bearer %s\n' "${key}" > "${header_file}"
+	curl -sS --max-time 20 -H "@${header_file}" -w '\n%{http_code}' "${2}" || true
+	rm -f "${header_file}"
+}
+
+balance_one () {
+	local service="${1}"
+	local url
+	local reply
+	local code
+
+	case "${service}" in
+		pixellab) url="${PIXELLAB_BALANCE_URL}" ;;
+		meshy) url="${MESHY_BALANCE_URL}" ;;
+	esac
+	if [[ ! -s "$(key_file "${service}")" ]]
+	then
+		echo "${service}: no key (ai-media key ${service})"
+		return 0
+	fi
+	reply="$(curl_with_key "${service}" "${url}")"
+	code="${reply##*$'\n'}"
+	reply="${reply%$'\n'*}"
+	if [[ "${code}" == '200' ]]
+	then
+		echo "${service}: ${reply}"
+	else
+		echo "${service}: HTTP ${code} ${reply}"
+	fi
+}
+
+cmd_balance () {
+	if [[ $# -eq 1 ]]
+	then
+		check_service "$@"
+		balance_one "${1}"
+	else
+		balance_one pixellab
+		balance_one meshy
+	fi
+}
+
+# codex_has SERVICE -- is a [mcp_servers.SERVICE] table already there
+codex_has () {
+	grep -q "^\[mcp_servers\.${1}\]" "${HOME}/.codex/config.toml" 2>/dev/null
+}
+
+cmd_register () {
+	local self
+	local service
+	self="$(command -v ai-media || readlink -f "${BASH_SOURCE[0]}")"
+
+	for service in pixellab meshy
+	do
+		if command -v claude >/dev/null
+		then
+			if claude mcp get "${service}" >/dev/null 2>&1
+			then
+				echo "claude: ${service} already registered"
+			else
+				claude mcp add -s user "${service}" -- "${self}" mcp "${service}"
+			fi
+		fi
+		if [[ -f "${HOME}/.codex/config.toml" ]]
+		then
+			if codex_has "${service}"
+			then
+				echo "codex: ${service} already registered"
+			else
+				printf '\n[mcp_servers.%s]\ncommand = "%s"\nargs = [ "mcp", "%s" ]\nstartup_timeout_sec = 60\n' \
+					"${service}" "${self}" "${service}" >> "${HOME}/.codex/config.toml"
+				echo "codex: ${service} added to ~/.codex/config.toml"
+			fi
+		fi
+	done
+}
+
+cmd_status () {
+	local service
+	for service in pixellab meshy
+	do
+		if [[ -s "$(key_file "${service}")" ]]
+		then
+			echo "${service}: key stored ($(key_file "${service}"))"
+		else
+			echo "${service}: no key"
+		fi
+		if command -v claude >/dev/null && claude mcp get "${service}" >/dev/null 2>&1
+		then
+			echo "  claude: registered"
+		else
+			echo "  claude: not registered"
+		fi
+		if codex_has "${service}"
+		then
+			echo "  codex: registered"
+		else
+			echo "  codex: not registered"
+		fi
+	done
+}
+
+main () {
+	if [[ $# -lt 1 ]]
+	then
+		usage >&2
+		exit 1
+	fi
+
+	local command="${1}"
+	shift
+	case "${command}" in
+		-h|--help|help) usage ;;
+		--license) print_license ;;
+		key) cmd_key "$@" ;;
+		mcp) cmd_mcp "$@" ;;
+		balance) cmd_balance "$@" ;;
+		register) cmd_register ;;
+		status) cmd_status ;;
+		*) usage >&2; exit 1 ;;
+	esac
+}
+
+main "$@"
