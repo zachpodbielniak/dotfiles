@@ -431,6 +431,27 @@ build-ollama-vulkan:
     echo "  podman run --rm --device /dev/dri --entrypoint bash \\"
     echo "    localhost/ollama-vulkan:latest -c 'ollama serve 2>&1 | grep \"inference compute\"'"
 
+# acestep.cpp (ACE-Step 1.5 music generation, szzl's ai.* commands) ships no
+# container image. This builds ace-server from a pinned commit with the Vulkan
+# backend for lt-zach's Radeon 890M. Required by ace-step-lt-zach.container,
+# which references it by name; the weights download into
+# ~/.data/ace-step/models on the container's first start.
+#
+
+# build the local ace-server (ACE-Step music model) Vulkan image (lt-zach)
+build-ace-step-vulkan:
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    mkdir -p "${HOME}/.data/ace-step/models"
+    podman build -t localhost/ace-step-vulkan:latest \
+        "{{ justfile_directory() }}/.supporting_files/ace_step_vulkan"
+
+    echo
+    echo "built localhost/ace-step-vulkan:latest"
+    echo "start it with: systemctl --user daemon-reload && systemctl --user start ace-step-lt-zach"
+    echo "check it with: curl -s http://127.0.0.1:8085/health"
+
 # The Podman quadlets are NOT listed here - the quadlet generator wires them
 # into default.target itself, so they need no `systemctl --user enable`. These
 # units do. Idempotent; safe to re-run after any stow.
