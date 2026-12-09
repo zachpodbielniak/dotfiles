@@ -6,6 +6,9 @@
 #
 #   sources: libresticker  - the *-matrix.zip assets on a libresticker release
 #   targets: gowl          - the gowl sticker library, via `gowl-sticker import`
+#            lattice       - lattice local packs ($XDG_DATA_HOME/lattice/stickers),
+#                            unzipped with the MSC2545 pack.json turned into
+#                            lattice's pack.yaml
 #
 # `gowl-sticker import` always makes a NEW collection, so the gowl target keeps
 # a sha256 per zip in its state file and only touches a pack when its zip
@@ -27,7 +30,7 @@ PROG="sync_stickers"
 
 # Registered sources and targets, in the order they run.
 SOURCES=(libresticker)
-TARGETS=(gowl)
+TARGETS=(gowl lattice)
 
 # Forgejo/Gitea API root of the libresticker repository.
 LIBRESTICKER_REPO_API="${SYNC_STICKERS_LIBRESTICKER_API:-https://git.mcgoaty.com/api/v1/repos/ben/libresticker}"
@@ -44,6 +47,7 @@ OPT_RELEASE="latest"
 OPT_FORCE=0
 OPT_DRY_RUN=0
 OPT_GOWL_DIR=""
+OPT_LATTICE_DIR=""
 
 # ----------------------------------------------------------------------------
 # Output helpers: colour on a terminal unless NO_COLOR is set.
@@ -95,6 +99,9 @@ usage () {
 	    -r, --release TAG    libresticker release tag (default: latest)
 	    -d, --dir DIR        gowl sticker library (default: \$GOWL_STICKER_DIR,
 	                         else \$XDG_DATA_HOME/gowl/stickers)
+	    -L, --lattice-dir DIR
+	                         lattice sticker directory (default:
+	                         \$XDG_DATA_HOME/lattice/stickers)
 	    -f, --force          re-import packs even when unchanged
 	    -n, --dry-run        download and compare, but change nothing
 	    -l, --list           list sources and targets
@@ -105,7 +112,8 @@ usage () {
 	Targets: ${TARGETS[*]}
 
 	A changed pack replaces its old gowl collection: the old one goes to the
-	trash, so tags and favourites set on it are not carried over.
+	trash, so tags and favourites set on it are not carried over. A changed
+	lattice pack directory is moved to the trash (gio trash) and replaced.
 
 	Environment:
 	    SYNC_STICKERS_LIBRESTICKER_API  libresticker repo API root
@@ -121,6 +129,7 @@ usage () {
 	    ${PROG} -p wonton-lawyer -p robin
 	    ${PROG} --source libresticker --target gowl --release v0.6.9
 	    ${PROG} --force --dir ~/tmp/stickers
+	    ${PROG} --target lattice --lattice-dir ~/tmp/lattice-stickers
 	EOF
 }
 
@@ -370,6 +379,207 @@ gowl_state_record () {
 }
 
 # ----------------------------------------------------------------------------
+# Target: lattice
+#
+# lattice loads local packs from directories under
+# $XDG_DATA_HOME/lattice/stickers (g_get_user_data_dir() in
+# lattice-sticker-store.c); each directory is a pack whose id is the directory
+# name, described by a pack.yaml. It has no import command, so this target
+# does what lattice_sticker_store_import() would: unzip into a hidden staging
+# directory beside the target, write pack.yaml from the zip's MSC2545
+# pack.json, and rename it into place.
+#
+# The pack id is the pack.json `org.libresticker.pack`, else the zip name
+# without -matrix.zip. State lives in STATE_DIR/lattice.yaml:
+#
+#   <source>:
+#     <zip name>:
+#       sha256: ...
+#       pack: <pack id>
+#       synced: <ISO 8601>
+#
+# Per zip, the same rules as gowl: missing -> install; same sha -> skip;
+# present with no state -> adopt; sha differs (or --force) -> the old
+# directory goes to the trash and the new one is installed.
+# ----------------------------------------------------------------------------
+
+lattice_library_root () {
+	if [[ -n "${OPT_LATTICE_DIR}" ]]
+	then
+		printf '%s\n' "${OPT_LATTICE_DIR}"
+	else
+		printf '%s\n' "${XDG_DATA_HOME:-${HOME}/.local/share}/lattice/stickers"
+	fi
+}
+
+# lattice_pack_yaml <pack.json> : print lattice's pack.yaml for an MSC2545
+# pack.json from libresticker. Shortcodes are the image keys; each image's
+# file comes from `org.libresticker.file`, the pack avatar from the image
+# named by `org.libresticker.avatar`. Only keys lattice knows are written,
+# since unknown ones become load warnings.
+lattice_pack_yaml () {
+	# shellcheck disable=SC2016 # $a is a yq variable, not a shell one
+	yq -p json -o yaml '
+		.pack["org.libresticker.avatar"] as $a
+		| {
+			"display_name": .pack.display_name,
+			"avatar": .images[$a]["org.libresticker.file"],
+			"usage": .pack.usage,
+			"images": (.images | with_entries(.value = {
+				"file": .value["org.libresticker.file"],
+				"body": .value.body,
+				"usage": .value.usage
+			}))
+		}
+		| with(select(.avatar == null); del(.avatar))
+		| with(select(.usage == null); del(.usage))
+	' "${1}"
+}
+
+# lattice_install <root> <zip> <pack id> : unzip and convert into a staging
+# directory, trash any existing pack directory, then move staging into place.
+lattice_install () {
+	local root="${1}"
+	local zip="${2}"
+	local id="${3}"
+	local dest="${root}/${id}"
+
+	# Hidden name: lattice pack ids cannot start with '.', so a staging
+	# directory left by a crash is never loaded as a pack.
+	local stage
+	stage="$(mktemp -d "${root}/.sync_stickers-XXXXXX")" || return 1
+
+	# -j flattens entry paths, so nothing can land outside the staging dir.
+	if ! unzip -qq -j -o "${zip}" -d "${stage}"
+	then
+		warn "lattice: cannot unzip $(basename "${zip}")"
+		rm -rf "${stage}"
+		return 1
+	fi
+	if [[ ! -f "${stage}/pack.json" ]]
+	then
+		warn "lattice: $(basename "${zip}") has no pack.json"
+		rm -rf "${stage}"
+		return 1
+	fi
+	if ! lattice_pack_yaml "${stage}/pack.json" >"${stage}/pack.yaml"
+	then
+		warn "lattice: cannot convert pack.json in $(basename "${zip}")"
+		rm -rf "${stage}"
+		return 1
+	fi
+	rm -f "${stage}/pack.json"
+	chmod 0755 "${stage}"
+
+	if [[ -e "${dest}" ]]
+	then
+		info "lattice: trashing old pack ${id}"
+		if ! gio trash "${dest}"
+		then
+			warn "lattice: could not trash ${dest}"
+			rm -rf "${stage}"
+			return 1
+		fi
+	fi
+	mv -T "${stage}" "${dest}"
+}
+
+target_lattice_sync () {
+	local source="${1}"
+	shift
+
+	need_cmd unzip yq sha256sum gio
+
+	local root
+	root="$(lattice_library_root)"
+	local state="${STATE_DIR}/lattice.yaml"
+	mkdir -p "${STATE_DIR}" "${root}"
+	[[ -f "${state}" ]] || printf '{}\n' >"${state}"
+
+	local zip name sha old_sha id count
+	local installed=0 replaced=0 skipped=0 failed=0
+	for zip in "$@"
+	do
+		name="$(basename "${zip}")"
+		sha="$(sha256sum "${zip}" | cut -d' ' -f1)"
+		old_sha="$(SRC="${source}" ZIP="${name}" yq '.[strenv(SRC)][strenv(ZIP)].sha256 // ""' "${state}")"
+
+		# Pack id from the zip's pack.json, else the zip name.
+		id="$(unzip -p "${zip}" pack.json 2>/dev/null \
+			| yq -p json '.pack["org.libresticker.pack"] // ""' 2>/dev/null || true)"
+		[[ -n "${id}" ]] || id="${name%-matrix.zip}"
+		if [[ ! "${id}" =~ ^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$ ]]
+		then
+			warn "lattice: ${name}: invalid pack id '${id}'"
+			failed=$((failed + 1))
+			continue
+		fi
+
+		# Decide what to do with this zip.
+		if [[ -d "${root}/${id}" ]] && (( OPT_FORCE == 0 ))
+		then
+			if [[ "${old_sha}" == "${sha}" ]]
+			then
+				info "lattice: ${name} unchanged (${id})"
+				skipped=$((skipped + 1))
+				continue
+			fi
+			if [[ -z "${old_sha}" ]]
+			then
+				info "lattice: ${name} already present as ${id}; adopting"
+				if (( OPT_DRY_RUN == 0 ))
+				then
+					lattice_state_record "${state}" "${source}" "${name}" "${sha}" "${id}"
+				fi
+				skipped=$((skipped + 1))
+				continue
+			fi
+		fi
+
+		if (( OPT_DRY_RUN ))
+		then
+			if [[ -d "${root}/${id}" ]]
+			then
+				ok "lattice: would replace ${id} with ${name}"
+			else
+				ok "lattice: would install ${name} as ${id}"
+			fi
+			continue
+		fi
+
+		local existed=0
+		[[ -d "${root}/${id}" ]] && existed=1
+		if ! lattice_install "${root}" "${zip}" "${id}"
+		then
+			warn "lattice: install failed: ${name}"
+			failed=$((failed + 1))
+			continue
+		fi
+		lattice_state_record "${state}" "${source}" "${name}" "${sha}" "${id}"
+
+		count="$(yq '.images | length' "${root}/${id}/pack.yaml")"
+		if (( existed ))
+		then
+			ok "lattice: updated ${name} -> ${id} (${count} stickers)"
+			replaced=$((replaced + 1))
+		else
+			ok "lattice: installed ${name} -> ${id} (${count} stickers)"
+			installed=$((installed + 1))
+		fi
+	done
+
+	info "lattice: ${installed} installed, ${replaced} updated, ${skipped} unchanged, ${failed} failed"
+	(( failed == 0 ))
+}
+
+# lattice_state_record <state> <source> <zip name> <sha256> <pack id>
+lattice_state_record () {
+	SRC="${2}" ZIP="${3}" SHA="${4}" PACK="${5}" NOW="$(date -Iseconds)" \
+		yq -i '.[strenv(SRC)][strenv(ZIP)] = {"sha256": strenv(SHA), "pack": strenv(PACK), "synced": strenv(NOW)}' \
+		"${1}"
+}
+
+# ----------------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------------
 
@@ -402,6 +612,11 @@ parse_args () {
 			-d|--dir)
 				[[ $# -ge 2 ]] || die "${1} needs a value"
 				OPT_GOWL_DIR="${2}"
+				shift 2
+				;;
+			-L|--lattice-dir)
+				[[ $# -ge 2 ]] || die "${1} needs a value"
+				OPT_LATTICE_DIR="${2}"
 				shift 2
 				;;
 			-f|--force)
