@@ -14,11 +14,11 @@
  *     window) are plain struct assignments — the natural C path.
  *   - Key/mouse bindings use gsurf_config_set_keybind()/_set_mousebind(),
  *     which normalize the binding string exactly like the YAML loader.
- *   - Module options are read by each module from a YAML `modules:` mapping
- *     (gsurf_config_get_module_node()); there is no typed C struct for them,
- *     so the module block is layered in via gsurf_config_load_from_data().
- *     That is a normal, supported technique: a C config may call the library
- *     loader to populate the parts that live in the YAML mapping.
+ *   - Module options (gsurf 0.8+) are typed structs too:
+ *     config->modules.<name>.<key> assignments in configure_modules().
+ *     For an older gsurf the same options come from the embedded YAML
+ *     string under the version guard, which can go once the image ships
+ *     gsurf 0.8.
  */
 
 /* Installed headers need their root on the include path; the image's
@@ -27,6 +27,279 @@
 
 #include <gsurf/gsurf.h>
 
+#if GSURF_CHECK_VERSION(0, 8, 0)
+/*
+ * Module options (gsurf 0.8, docs/c-config.org "Module options"): every
+ * module's options are a typed struct in config->modules, one field per
+ * YAML key. Strings and lists: GSURF_CONFIG_SET_STRING() / _STRV(); maps:
+ * g_hash_table_replace(); list entries: the module's _new(). A module or
+ * option not set here keeps the built-in default (default-config.yaml):
+ * modules no longer turn off by being left out.
+ */
+#define SET GSURF_CONFIG_SET_STRING
+
+/* A container (Firefox colour) and the hosts that open in it. */
+static void
+add_container(
+	GsurfModuleConfigs	*m,
+	const gchar		*name,
+	const gchar		*color,
+	const gchar *const	*hosts
+){
+	GsurfContainersConfigEntry *entry;
+
+	entry = gsurf_containers_config_entry_new(name);
+	SET(entry->color, color);
+	GSURF_CONFIG_SET_STRV(entry->hosts, hosts);
+	g_ptr_array_add(m->containers.containers, entry);
+}
+
+static void
+configure_modules(
+	GsurfModuleConfigs	*m
+){
+	static const gchar *const repeatable[] = { "H", "J", "K", "L", NULL };
+	static const gchar *const adblock_hosts[] = { "~/.config/gsurf/adblock/hosts", NULL };
+	static const gchar *const none[] = { NULL };
+	static const gchar *const personal_hosts[] = {
+		"(^|\\.)gmail\\.com$",
+		"(^|\\.)claude\\.(ai|com)$",
+		"(^|\\.)grok\\.com$",
+		"(^|\\.)perplexity\\.ai$",
+		"(^|\\.)proton\\.me$",
+		"(^|\\.)protonmail\\.com$",
+		NULL
+	};
+	static const gchar *const work_hosts[] = {
+		"dynatrace",
+		"dt-rnd",
+		"dt-planning",
+		"(^|\\.)office\\.com$",
+		NULL
+	};
+	static const gchar *const banking_hosts[] = {
+		"fidelity",
+		"americanexpress",
+		"(^|\\.)chase\\.com$",
+		"(^|\\.)citi(bank|cards)?\\.com$",
+		"schwab",
+		"bankofamerica",
+		NULL
+	};
+	static const gchar *const shopping_hosts[] = {
+		"(^|\\.)amazon\\.com$",
+		"(^|\\.)walmart\\.com$",
+		"(^|\\.)midwayusa\\.com$",
+		"(^|\\.)ebay\\.com$",
+		"pipesandcigars",
+		NULL
+	};
+	static const gchar *const media_hosts[] = {
+		"(^|\\.)youtube\\.com$",
+		"(^|\\.)youtu\\.be$",
+		"(^|\\.)facebook\\.com$",
+		NULL
+	};
+
+	/* --- modal: vim modes and link hints --- */
+	m->modal.enabled = TRUE;
+	SET(m->modal.start_mode, "normal");
+	m->modal.scroll_step = 60;
+	SET(m->modal.hint_key, "f");
+	SET(m->modal.hint_key_newview, "F");
+	SET(m->modal.hint_chars, "asdfghjkl");
+	SET(m->modal.hint_bg, "#ffd700");
+	SET(m->modal.hint_fg, "#000000");
+	m->modal.hint_font_size = 24;                   /* 18pt = 24 CSS pixels */
+
+	/* --- minibuffer: which-key echo area, find-file / M-x prompts --- */
+	m->minibuffer.enabled = TRUE;
+	m->minibuffer.max_rows = 12;
+
+	/* --- chromebar: the address bar; wmux's status line shows the mode --- */
+	m->chromebar.enabled = TRUE;
+	SET(m->chromebar.key_focus, "Ctrl+l");
+	m->chromebar.mode_indicator = FALSE;
+
+	/* --- search_engines: libresearch first; replaces the built-in set --- */
+	m->search_engines.enabled = TRUE;
+	SET(m->search_engines.default_engine, "lr");
+	m->search_engines.default_is_search = TRUE;
+	g_ptr_array_set_size(m->search_engines.engines, 0);
+	g_ptr_array_add(m->search_engines.engines,
+		gsurf_search_engines_config_engine_new("lr", "l ", "http://127.0.0.1:9000/search?q=%s&category=web"));
+	g_ptr_array_add(m->search_engines.engines,
+		gsurf_search_engines_config_engine_new("ddg", "d ", "https://duckduckgo.com/?q=%s"));
+	g_ptr_array_add(m->search_engines.engines,
+		gsurf_search_engines_config_engine_new("google", "g ", "https://www.google.com/search?q=%s"));
+	g_ptr_array_add(m->search_engines.engines,
+		gsurf_search_engines_config_engine_new("wiki", "w ", "https://en.wikipedia.org/w/index.php?search=%s"));
+	g_ptr_array_add(m->search_engines.engines,
+		gsurf_search_engines_config_engine_new("gh", "gh ", "https://github.com/search?q=%s"));
+
+	/* --- tabs: no top strip, tabs live in the Ctrl+Shift+. sidebar --- */
+	m->tabs.enabled = TRUE;
+	SET(m->tabs.key_new, "Ctrl+t");
+	SET(m->tabs.key_close, "Ctrl+w");
+	SET(m->tabs.key_next, "Ctrl+Tab");
+	SET(m->tabs.key_prev, "Ctrl+Shift+Tab");
+	m->tabs.strip = FALSE;
+
+	/*
+	 * Containers, mirroring the LibreWolf profile:
+	 *   - Temporary Containers (automatic mode on new tabs, gray, removed
+	 *     15 minutes after the last tab closes) -> new_tab "temporary",
+	 *     temp_color, temp_cleanup_delay 900;
+	 *   - Sidebery's per-container "reopen rules" (URL substrings) -> host
+	 *     regexes. gsurf matches the bare host, so a word that would also
+	 *     hit unrelated hosts ("chase" in "purchase", "citi" in "cities",
+	 *     "amazon" in "amazonaws") is anchored to its domain; brand and
+	 *     internal-host fragments stay substrings, as in Sidebery.
+	 * Colours are Firefox's container colours.
+	 */
+	m->containers.enabled = TRUE;
+	SET(m->containers.new_tab, "temporary");
+	m->containers.inherit_opener = TRUE;
+	m->containers.temp_cleanup_delay = 900;
+	SET(m->containers.temp_color, "#7c7c7d");
+	g_ptr_array_set_size(m->containers.containers, 0);
+	add_container(m, "Personal", "#37adff", personal_hosts);
+	add_container(m, "Work", "#ff9f00", work_hosts);
+	add_container(m, "Banking", "#51cd00", banking_hosts);
+	add_container(m, "Shopping", "#ff4bda", shopping_hosts);
+	add_container(m, "Media", "#af51f5", media_hosts);
+
+	/*
+	 * wmux: tmux-style panes (docs/wmux.org). tmux defaults: prefix C-b,
+	 * % / " split (C-% / C-" duplicate the page), C-h/j/k/l move between
+	 * panes (so C-l no longer focuses the address bar; use o), q numbers,
+	 * z zoom, c/n/p windows, : command prompt. Pane borders take the tab's
+	 * container colour; the active pane is brighter and wider.
+	 * Every option is listed at its default so it is easy to tweak. Extras
+	 * on top of tmux: | and - split, H/J/K/L resize by 5 (repeatable), g
+	 * opens GitHub in a split, M-d main-vertical layout. To keep C-l for
+	 * the address bar: g_hash_table_replace(m->wmux.root_bindings,
+	 * g_strdup("C-l"), g_strdup("")).
+	 */
+	m->wmux.enabled = TRUE;
+	SET(m->wmux.new_tab, "solo");                   /* Ctrl+t shows the new tab alone */
+	SET(m->wmux.prefix, "C-b");
+	m->wmux.prefix_timeout = 0;
+	m->wmux.repeat_time = 500;
+	m->wmux.display_panes_time = 1000;
+	m->wmux.split_ratio = 50;
+	m->wmux.min_pane_pct = 10;
+	SET(m->wmux.on_pane_kill, "close_tab");
+	SET(m->wmux.on_tab_close, "close_pane");
+	m->wmux.confirm_kill = TRUE;
+	m->wmux.mouse = TRUE;
+	m->wmux.remember_layout = TRUE;
+	m->wmux.gap = 2;
+	m->wmux.border_width = 1;
+	m->wmux.active_border_width = 2;
+	SET(m->wmux.border_color, "#45475a");
+	SET(m->wmux.active_border_color, "#89b4fa");
+	m->wmux.container_colors = TRUE;
+	m->wmux.inactive_opacity = 0.55;
+	m->wmux.active_brighten = 0.25;
+	m->wmux.status = TRUE;
+	SET(m->wmux.status_position, "bottom");
+	SET(m->wmux.status_bg, "#181825");
+	SET(m->wmux.status_fg, "#cdd6f4");
+	SET(m->wmux.status_current_fg, "#89b4fa");
+	m->wmux.window_name_max = 20;
+	g_hash_table_remove_all(m->wmux.bindings);
+	g_hash_table_replace(m->wmux.bindings, g_strdup("|"), g_strdup("split-window -h"));
+	g_hash_table_replace(m->wmux.bindings, g_strdup("-"), g_strdup("split-window -v"));
+	g_hash_table_replace(m->wmux.bindings, g_strdup("H"), g_strdup("resize-pane -L 5"));
+	g_hash_table_replace(m->wmux.bindings, g_strdup("J"), g_strdup("resize-pane -D 5"));
+	g_hash_table_replace(m->wmux.bindings, g_strdup("K"), g_strdup("resize-pane -U 5"));
+	g_hash_table_replace(m->wmux.bindings, g_strdup("L"), g_strdup("resize-pane -R 5"));
+	g_hash_table_replace(m->wmux.bindings, g_strdup("g"), g_strdup("split-window -h https://github.com"));
+	g_hash_table_replace(m->wmux.bindings, g_strdup("M-d"), g_strdup("select-layout main-vertical"));
+	GSURF_CONFIG_SET_STRV(m->wmux.repeatable, repeatable);
+	g_hash_table_remove_all(m->wmux.root_bindings);
+
+	/*
+	 * session: reopen the tabs (with their containers and the wmux windows /
+	 * panes above) at the next start. Each running gsurf gets its own slot
+	 * file (session-0.yaml for the first, session-1.yaml for a second one
+	 * open alongside, ...); a crashed gsurf frees its slot for the next
+	 * start. Saves on every navigation, tab switch, tab close/move and wmux
+	 * change, plus every 30 s for in-page URL changes (unchanged sessions are
+	 * not rewritten). Kiosk/PWA windows never touch it. Ctrl+Shift+s is the
+	 * javascript toggle below, so the save key is Ctrl+Alt+s.
+	 */
+	m->session.enabled = TRUE;
+	m->session.auto_restore = TRUE;
+	SET(m->session.file, "~/.local/share/gsurf/session.yaml");
+	m->session.slots = TRUE;
+	m->session.autosave_interval = 30;
+	SET(m->session.key_save, "Ctrl+Alt+s");
+
+	/* --- history, homepage --- */
+	m->history.enabled = TRUE;
+	SET(m->history.file, "~/.local/share/gsurf/history");
+	m->history.log_titles = TRUE;
+	m->homepage.enabled = TRUE;
+	SET(m->homepage.uri, "http://127.0.0.1:9000/");
+	SET(m->homepage.key_home, "Ctrl+Home");
+
+	/* --- toggles: setting -> key; replaces the built-in set --- */
+	m->toggles.enabled = TRUE;
+	m->toggles.notify_on_toggle = TRUE;
+	g_hash_table_remove_all(m->toggles.keys);
+	g_hash_table_replace(m->toggles.keys, g_strdup("javascript"), g_strdup("Ctrl+Shift+s"));
+	g_hash_table_replace(m->toggles.keys, g_strdup("images"), g_strdup("Ctrl+Shift+m"));
+	g_hash_table_replace(m->toggles.keys, g_strdup("webgl"), g_strdup("Ctrl+Shift+w"));
+	g_hash_table_replace(m->toggles.keys, g_strdup("caret_browsing"), g_strdup("Ctrl+i"));
+	g_hash_table_replace(m->toggles.keys, g_strdup("developer_extras"), g_strdup("Ctrl+Shift+d"));
+
+	/* --- find_bar, cookie_policy, adblock --- */
+	m->find_bar.enabled = TRUE;
+	SET(m->find_bar.key_next, "n");
+	SET(m->find_bar.key_prev, "N");
+	m->cookie_policy.enabled = TRUE;
+	SET(m->cookie_policy.policy, "no-third-party");
+	SET(m->cookie_policy.key_toggle, "Ctrl+Shift+at");
+	m->adblock.enabled = TRUE;
+	g_ptr_array_set_size(m->adblock.filter_lists, 0);   /* hosts files only, as before */
+	SET(m->adblock.filters, "");
+	GSURF_CONFIG_SET_STRV(m->adblock.host_files, adblock_hosts);
+	GSURF_CONFIG_SET_STRV(m->adblock.whitelist, none);
+
+	/* --- downloads, bookmarks, playexternal, inspector --- */
+	m->downloads.enabled = TRUE;
+	SET(m->downloads.dir, "~/Downloads");
+	m->bookmarks.enabled = TRUE;
+	SET(m->bookmarks.file, "~/.local/share/gsurf/bookmarks");
+	SET(m->bookmarks.dmenu_cmd, "dmenu -l 20 -i");
+	SET(m->bookmarks.key_add, "Ctrl+d");
+	SET(m->bookmarks.key_open, "Ctrl+Shift+b");     /* Ctrl+Shift+d is the dev-extras toggle */
+	m->playexternal.enabled = TRUE;
+	SET(m->playexternal.command, "mpv --");
+	SET(m->playexternal.key, "Ctrl+m");
+	m->inspector.enabled = TRUE;
+	SET(m->inspector.key, "Ctrl+Shift+i");
+
+	/* --- dark_mode, status_bar, permissions --- */
+	m->dark_mode.enabled = TRUE;
+	SET(m->dark_mode.mode, "auto");
+	m->dark_mode.force_dark_css = FALSE;
+	m->status_bar.enabled = TRUE;
+	m->geolocation.enabled = TRUE;
+	SET(m->geolocation.default_policy, "deny");
+	m->notifications.enabled = TRUE;
+	SET(m->notifications.allow_web_notifications, "ask");
+
+	/* The built-in defaults turn these on too; this config never used
+	 * them (before 0.8 leaving a module out turned it off). */
+	m->frames.enabled = FALSE;
+	m->site_styles.enabled = FALSE;
+}
+#undef SET
+#else /* gsurf < 0.8: module options as embedded YAML. Delete this branch
+       * (down to its #endif) once the image ships gsurf 0.8. */
 /* The module section, identical to the `modules:` block of
  * data/sensible-config.yaml. Layered over the active config below. */
 static const char *SENSIBLE_MODULES_YAML =
@@ -255,6 +528,7 @@ static const char *SENSIBLE_MODULES_YAML =
 "  notifications:\n"
 "    enabled: true\n"
 "    allow_web_notifications: ask\n";
+#endif /* GSURF_CHECK_VERSION(0, 8, 0) */
 
 G_MODULE_EXPORT gboolean
 gsurf_config_init(void)
@@ -351,6 +625,18 @@ gsurf_config_init(void)
 	 * and a leader binding everywhere:
 	 * gsurf_keymap_manager_bind(gsurf_keymap_manager_get_default(), "doom",
 	 *     "leader", "o g", "open https://gitlab.com", NULL); */
+
+	/* The homepage (the `home` action): C-x h everywhere (global, so it
+	 * works while typing too), g h in normal state as in evil. */
+	gsurf_keymap_manager_bind(gsurf_keymap_manager_get_default(), "doom",
+		"global", "C-x h", "home", NULL);
+#if GSURF_CHECK_VERSION(0, 8, 1)
+	/* gsurf 0.8.1 made modal's g g / g t keymap bindings too, so g h
+	 * joins them under one g prefix; on 0.8.0 and older a profile's g
+	 * prefix would swallow modal's gg/gt, hence the guard. */
+	gsurf_keymap_manager_bind(gsurf_keymap_manager_get_default(), "doom",
+		"normal", "g h", "home", NULL);
+#endif
 #endif
 
 	/* ===== Mousebinds ===== */
@@ -359,7 +645,12 @@ gsurf_config_init(void)
 	gsurf_config_set_mousebind(config, "Button2",      GSURF_ACTION_OPEN_NEW_VIEW_BACKGROUND);
 	gsurf_config_set_mousebind(config, "Ctrl+Button1", GSURF_ACTION_OPEN_NEW_VIEW_BACKGROUND);
 
-	/* ===== Modules ===== (read from a YAML mapping; layered via the loader) */
+	/* ===== Modules ===== */
+#if GSURF_CHECK_VERSION(0, 8, 0)
+	configure_modules(&config->modules);
+	return TRUE;
+#else
 	/* Propagate module-config failures instead of accepting a partial config. */
 	return gsurf_config_load_from_data(config, SENSIBLE_MODULES_YAML, -1, NULL);
+#endif
 }
