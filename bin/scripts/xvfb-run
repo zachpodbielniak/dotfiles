@@ -19,6 +19,7 @@ set -euo pipefail
 
 SCRIPT_NAME="xvfb-run"
 SIZE="1280x800"
+COMPOSITOR="mutter"
 WAIT_TIMEOUT=10
 ERROR_FILE=""
 
@@ -29,10 +30,16 @@ usage () {
 	cat << 'EOF'
 xvfb-run - run a command on a private, headless Wayland display
 
-A drop-in stand-in for xvfb-run that uses a headless mutter (virtual
-monitor, no output, no Xwayland) instead of Xvfb. Every GUI test, screenshot
-or smoke run that needs "a display" can go through this without touching
-the live desktop session.
+A drop-in stand-in for xvfb-run that uses a headless Wayland compositor
+instead of Xvfb: mutter (virtual monitor, no output, no Xwayland; the
+default) or gowl (wlroots headless backend, no outputs or input
+devices). Every GUI test, screenshot or smoke run that needs "a display"
+can go through this without touching the live desktop session.
+
+Why gowl: to test against a wlroots compositor (the one the gowl/cmacs
+session runs) as well as mutter. Either way GTK gets no portal and no
+dconf, so settings a desktop provides (e.g. gtk-xft-dpi, the font
+resolution) stay unset; a test that depends on one must set it itself.
 
 It is built to be safe to run many times in parallel (e.g. from several
 agent sessions at once):
@@ -49,6 +56,13 @@ agent sessions at once):
     no a11y bus
   - DISPLAY, WAYLAND_DISPLAY and DBUS_SESSION_BUS_ADDRESS from the real
     session are dropped
+  - with --compositor gowl, gowl itself also gets a private HOME and XDG
+    config/data/state/cache dirs, a config of its own (no modules, logs to
+    stderr; never ~/.config/gowl), the headless backend only (no libinput,
+    no KMS, no seat; at most a shared render node for GLES2), systemd and logind integration off (it would
+    otherwise take the private run for a seat session and import its
+    environment into the real user manager), and no inherited
+    GOWL_SOCKET/GOWL_MCP_SOCKET; the command loses those two as well
 
 USAGE:
 	xvfb-run [OPTIONS] [--] <command> [args...]
@@ -57,8 +71,9 @@ OPTIONS:
 	-h, --help              Show this help message
 	--license               Show license information
 	--size <WxH>            Virtual monitor size (default: 1280x800)
-	-e, --error-file <f>    Write mutter's output to <f> (default: shown
-	                        only when the display fails to start)
+	--compositor <name>     mutter (default) or gowl
+	-e, --error-file <f>    Write the compositor's output to <f> (default:
+	                        shown only when the display fails to start)
 
 	Accepted for xvfb-run compatibility and ignored:
 	-a, --auto-servernum    -l, --listen-tcp
@@ -69,7 +84,8 @@ OPTIONS:
 EXIT STATUS:
 	The command's own exit status, or 1 if the display could not start.
 
-REQUIRES (Fedora): mutter dbus-daemon
+REQUIRES (Fedora): mutter dbus-daemon; for --compositor gowl also
+util-linux (setpriv) and gowl (Immutablue/Hyacinth Macaw image)
 
 EXAMPLES:
 	# Run a GTK test binary headlessly (what Makefile test-gui recipes do)
@@ -80,6 +96,9 @@ EXAMPLES:
 
 	# Keep the compositor log for debugging
 	xvfb-run -e /tmp/mutter.log build/test-ui
+
+	# A headless gowl (wlroots) instead of mutter
+	xvfb-run --compositor gowl -a build/test-frames-webkit
 
 	# Flags meant for the command go after --
 	xvfb-run -- make test-gui
@@ -135,37 +154,87 @@ cleanup () {
 	rm -rf -- "${PRIVATE_RUNTIME}" 2>/dev/null || true
 }
 
-# run_display <size> <socket> <log> <timeout> <command> [args...]
+# run_display <compositor> <size> <socket> <log> <timeout> <command> [args...]
 #
 # Runs inside the private dbus-run-session (it is shipped there with
-# `declare -f`). Starts headless mutter on the private bus, waits for its
-# Wayland socket, runs the command against it and returns the command's
-# status after stopping mutter.
+# `declare -f`). Starts the headless compositor on the private bus, waits
+# for its Wayland socket, runs the command against it and returns the
+# command's status after stopping the compositor.
 run_display () {
-	local size="${1}"
-	local socket="${2}"
-	local log="${3}"
-	local timeout="${4}"
-	shift 4
+	local compositor="${1}"
+	local size="${2}"
+	local socket="${3}"
+	local log="${4}"
+	local timeout="${5}"
+	shift 5
 
 	local socket_path="${XDG_RUNTIME_DIR}/${socket}"
-	local mutter_pid
+	local gowl_dir="${XDG_RUNTIME_DIR}/gowl"
+	local comp_pid
 	local tries
 	local status=0
 
-	# Start the compositor: virtual monitor only, no X11.
-	mutter --headless --wayland --no-x11 \
-		--virtual-monitor "${size}" \
-		--wayland-display="${socket}" > "${log}" 2>&1 &
-	mutter_pid=$!
+	# --- Start the compositor. ---
+	if [[ "${compositor}" == "gowl" ]]
+	then
+		# gowl takes no socket name: wl_display_add_socket_auto() picks
+		# the first free wayland-N, which in a fresh runtime dir is
+		# wayland-0 (the caller passes that name).
+		#
+		# Its own private HOME and XDG dirs and a config of its own, so
+		# it never reads ~/.config/gowl nor writes its default
+		# ~/.config/gowl/gowl.log. No modules: nothing spawned, no bar,
+		# no portal backend.
+		mkdir -p "${gowl_dir}/home" "${gowl_dir}/config" "${gowl_dir}/data" \
+			"${gowl_dir}/state" "${gowl_dir}/cache"
+		printf '%s\n' 'log-level: "warning"' 'log-file: "stderr"' 'modules: {}' \
+			> "${gowl_dir}/config.yaml"
 
-	# Wait for the socket, bailing out early if mutter dies.
+		# The headless backend only: no libinput, no DRM/KMS, no seat, so no
+		# input device or output of the real machine is touched. wlroots
+		# picks the renderer itself (GLES2 on a shared, unprivileged render
+		# node, as mutter --headless does; pixman when there is none): a
+		# pixman compositor offers no dmabuf and GTK 4's Vulkan renderer
+		# then loses its surface. GOWL_DISABLE_SYSTEMD/LOGIND: with DISPLAY
+		# and WAYLAND_DISPLAY dropped, gowl would take this run for a
+		# seat session and run `systemctl --user import-environment` and
+		# start gowl-session.target on the REAL user manager. The seat
+		# gets a keyboard anyway (toolkits expect one). --pdeathsig:
+		# mutter quits when the private bus goes away, gowl (no D-Bus)
+		# would outlive an interrupted run; this ties it to this shell.
+		setpriv --pdeathsig TERM \
+			env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET \
+				-u GOWL_SOCKET -u GOWL_MCP_SOCKET -u WLR_RENDERER -u WLR_RENDER_DRM_DEVICE \
+				HOME="${gowl_dir}/home" \
+				XDG_CONFIG_HOME="${gowl_dir}/config" \
+				XDG_DATA_HOME="${gowl_dir}/data" \
+				XDG_STATE_HOME="${gowl_dir}/state" \
+				XDG_CACHE_HOME="${gowl_dir}/cache" \
+				WLR_BACKENDS=headless \
+				WLR_HEADLESS_OUTPUTS=1 \
+				WLR_LIBINPUT_NO_DEVICES=1 \
+				GOWL_DISABLE_SYSTEMD=1 \
+				GOWL_DISABLE_LOGIND=1 \
+				GOWL_SEAT_KEYBOARD=always \
+				GOWL_OUTPUT_SIZE="${size}" \
+				gowl --no-c-config --config "${gowl_dir}/config.yaml" \
+				> "${log}" 2>&1 &
+		comp_pid=$!
+	else
+		# Virtual monitor only, no X11.
+		mutter --headless --wayland --no-x11 \
+			--virtual-monitor "${size}" \
+			--wayland-display="${socket}" > "${log}" 2>&1 &
+		comp_pid=$!
+	fi
+
+	# --- Wait for the socket, bailing out early if the compositor dies. ---
 	tries=$(( timeout * 10 ))
 	while [[ ! -S "${socket_path}" ]]
 	do
-		if ! kill -0 "${mutter_pid}" 2>/dev/null
+		if ! kill -0 "${comp_pid}" 2>/dev/null
 		then
-			echo "xvfb-run: mutter exited before its Wayland socket appeared" >&2
+			echo "xvfb-run: ${compositor} exited before its Wayland socket appeared" >&2
 			cat "${log}" >&2 2>/dev/null || true
 			return 1
 		fi
@@ -174,15 +243,22 @@ run_display () {
 		then
 			echo "xvfb-run: no Wayland socket after ${timeout}s" >&2
 			cat "${log}" >&2 2>/dev/null || true
-			kill "${mutter_pid}" 2>/dev/null || true
+			kill "${comp_pid}" 2>/dev/null || true
+			wait "${comp_pid}" 2>/dev/null || true
 			return 1
 		fi
 		sleep 0.1
 	done
 
-	# Run the command against the private display, kept away from portals,
-	# gvfs, dconf and the a11y bus. WAYLAND_DISPLAY is absolute so tests that
-	# move XDG_RUNTIME_DIR again still find the socket.
+	# --- Run the command against the private display, kept away from
+	# portals, gvfs, dconf and the a11y bus. WAYLAND_DISPLAY is absolute so
+	# tests that move XDG_RUNTIME_DIR again still find the socket. Under
+	# gowl the command also loses the live session's gowl IPC sockets
+	# (gowl-msg then finds the private gowl in XDG_RUNTIME_DIR). ---
+	if [[ "${compositor}" == "gowl" ]]
+	then
+		set -- env -u GOWL_SOCKET -u GOWL_MCP_SOCKET "$@"
+	fi
 	env -u DISPLAY \
 		WAYLAND_DISPLAY="${socket_path}" \
 		GDK_BACKEND=wayland \
@@ -194,8 +270,8 @@ run_display () {
 		NO_AT_BRIDGE=1 \
 		"$@" || status=$?
 
-	kill "${mutter_pid}" 2>/dev/null || true
-	wait "${mutter_pid}" 2>/dev/null || true
+	kill "${comp_pid}" 2>/dev/null || true
+	wait "${comp_pid}" 2>/dev/null || true
 	return "${status}"
 }
 
@@ -215,6 +291,8 @@ main () {
 			--license) show_license; exit 0 ;;
 			--size) need_value "$@"; SIZE="${2}"; shift 2 ;;
 			--size=*) SIZE="${1#*=}"; shift ;;
+			--compositor) need_value "$@"; COMPOSITOR="${2}"; shift 2 ;;
+			--compositor=*) COMPOSITOR="${1#*=}"; shift ;;
 			-e|--error-file) need_value "$@"; ERROR_FILE="${2}"; shift 2 ;;
 			--error-file=*) ERROR_FILE="${1#*=}"; shift ;;
 			-a|--auto-servernum|-l|--listen-tcp) shift ;;
@@ -240,9 +318,19 @@ main () {
 		exit 1
 	fi
 
-	if ! command -v mutter >/dev/null 2>&1 || ! command -v dbus-run-session >/dev/null 2>&1
+	case "${COMPOSITOR}" in
+		mutter|gowl) ;;
+		*) err "--compositor must be mutter or gowl, got '${COMPOSITOR}'"; exit 1 ;;
+	esac
+
+	if ! command -v "${COMPOSITOR}" >/dev/null 2>&1 || ! command -v dbus-run-session >/dev/null 2>&1
 	then
-		err "needs mutter and dbus-run-session (Fedora packages: mutter dbus-daemon)"
+		err "needs ${COMPOSITOR} and dbus-run-session (Fedora packages: mutter dbus-daemon; gowl comes with the Immutablue image)"
+		exit 1
+	fi
+	if [[ "${COMPOSITOR}" == "gowl" ]] && ! command -v setpriv >/dev/null 2>&1
+	then
+		err "--compositor gowl needs setpriv (Fedora package: util-linux)"
 		exit 1
 	fi
 
@@ -259,8 +347,14 @@ main () {
 	trap 'exit 130' INT
 	trap 'exit 143' TERM
 
-	socket="wayland-xvfb-run-$$"
-	log="${ERROR_FILE:-${PRIVATE_RUNTIME}/mutter.log}"
+	# mutter is told its socket name; gowl takes the first free wayland-N.
+	if [[ "${COMPOSITOR}" == "gowl" ]]
+	then
+		socket="wayland-0"
+	else
+		socket="wayland-xvfb-run-$$"
+	fi
+	log="${ERROR_FILE:-${PRIVATE_RUNTIME}/${COMPOSITOR}.log}"
 	bus_config="${PRIVATE_RUNTIME}/session.conf"
 
 	# --- A session bus with no service directories: nothing can be
@@ -285,7 +379,7 @@ main () {
 		XDG_RUNTIME_DIR="${PRIVATE_RUNTIME}" \
 		dbus-run-session --config-file="${bus_config}" -- \
 		bash -c "$(declare -f run_display); run_display \"\$@\"" \
-		"${SCRIPT_NAME}" "${SIZE}" "${socket}" "${log}" "${WAIT_TIMEOUT}" "$@" \
+		"${SCRIPT_NAME}" "${COMPOSITOR}" "${SIZE}" "${socket}" "${log}" "${WAIT_TIMEOUT}" "$@" \
 		|| status=$?
 
 	return "${status}"
