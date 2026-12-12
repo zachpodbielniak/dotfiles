@@ -282,6 +282,14 @@ configure_modules(
 	m->inspector.enabled = TRUE;
 	SET(m->inspector.key, "Ctrl+Shift+i");
 
+#if GSURF_CHECK_VERSION(0, 9, 0)
+	/* --- reader (gsurf 0.9, docs/reader.org): Readability article view,
+	 * themed Catppuccin Mocha like the rest of the chrome. SPC t r / C-x x r
+	 * toggle it, SPC t R cycles themes for the session. --- */
+	m->reader.enabled = TRUE;
+	SET(m->reader.theme, "catppuccin-mocha");
+#endif
+
 	/* --- dark_mode, status_bar, permissions --- */
 	m->dark_mode.enabled = TRUE;
 	SET(m->dark_mode.mode, "auto");
