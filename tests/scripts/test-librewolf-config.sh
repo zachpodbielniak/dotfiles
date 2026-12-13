@@ -48,6 +48,8 @@ INI
 cmp "${repo_dir}/share/librewolf/chrome/userChrome.css" "${profile}/chrome/userChrome.css"
 rg -q 'example.setting' "${profile}/user.js"
 rg -q 'stylesheets", true' "${profile}/user.js"
+rg -qF 'user_pref("network.dns.echconfig.enabled", false);' "${profile}/user.js"
+rg -qF 'user_pref("network.dns.http3_echconfig.enabled", false);' "${profile}/user.js"
 rg -q 'original css' "${profile}/chrome/userChrome.css.~1~"
 "${script}" apply --profile "${profile}" >/dev/null
 [[ ! -e "${profile}/user.js.~2~" ]]
