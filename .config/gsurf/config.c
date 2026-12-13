@@ -65,6 +65,7 @@ configure_modules(
 		"(^|\\.)gmail\\.com$",
 		"(^|\\.)claude\\.(ai|com)$",
 		"(^|\\.)grok\\.com$",
+		"(^|\\.)x\\.(com|ai)$",
 		"(^|\\.)perplexity\\.ai$",
 		"(^|\\.)proton\\.me$",
 		"(^|\\.)protonmail\\.com$",
@@ -303,7 +304,18 @@ configure_modules(
 	/* The built-in defaults turn these on too; this config never used
 	 * them (before 0.8 leaving a module out turned it off). */
 	m->frames.enabled = FALSE;
-	m->site_styles.enabled = FALSE;
+
+	/* --- site_styles (docs/modules.org): per-site user stylesheets. A
+	 * rule's file is read once when the module loads, so CSS edits need a
+	 * gsurf restart; *.x.com also matches the bare host. --- */
+	m->site_styles.enabled = TRUE;
+	{
+		GsurfSiteStylesConfigRule *rule;
+
+		rule = gsurf_site_styles_config_rule_new("https://*.x.com/*");
+		SET(rule->file, "~/.config/gsurf/styles/x.com.css");
+		g_ptr_array_add(m->site_styles.rules, rule);
+	}
 }
 #undef SET
 #else /* gsurf < 0.8: module options as embedded YAML. Delete this branch
