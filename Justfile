@@ -9,7 +9,7 @@ known_hosts := "lt-zach mob-zach hacbook libreclaw-00 srv-zach"
 # Stow matches --ignore against the entire basename, so directory names like
 # .agents and files like AGENTS.md are listed as-is.
 
-stow_pkg_ignores := "--ignore=LICENSE --ignore=Justfile --ignore=tests --ignore=Containerfile --ignore=requirements.txt --ignore=trees --ignore=share --ignore=docs --ignore=.gitconfig --ignore=deps --ignore=.claude --ignore=.codex --ignore=.agents --ignore=AGENTS.md --ignore=AGENT.md"
+stow_pkg_ignores := "--ignore=LICENSE --ignore=Justfile --ignore=tests --ignore=Containerfile --ignore=requirements.txt --ignore=trees --ignore=share --ignore=docs --ignore=.gitconfig --ignore=deps --ignore=.claude --ignore=.codex --ignore=.agents --ignore=AGENTS.md --ignore=AGENT.md --ignore=archive"
 
 # normal stow operation
 
