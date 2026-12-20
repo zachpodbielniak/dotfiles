@@ -54,6 +54,43 @@ add_container(
 	g_ptr_array_add(m->containers.containers, entry);
 }
 
+#if !GSURF_CHECK_VERSION(0, 11, 1)
+/*
+ * Workaround for gsurf before 0.11.1: the session module reopens the saved tabs
+ * while it activates, before site_styles is active, so restored tabs never
+ * got their per-site styles (reloading did not help, a new tab did). This
+ * runs on the first turn of the main loop: every module is active by then
+ * and no page has arrived yet. Each tab is styled once; site_styles skips
+ * the ones it has done. gsurf 0.11.1 activates the session module last;
+ * delete this and its g_idle_add_full() once the image ships it.
+ */
+static gboolean
+style_restored_tabs(
+	gpointer	user_data
+){
+	GsurfModuleManager *manager = gsurf_module_manager_get_default();
+	GsurfApplication *app = gsurf_module_manager_get_application(manager);
+	GsurfModule *module;
+	GPtrArray *windows;
+	GPtrArray *views;
+	guint i;
+	guint j;
+
+	(void)user_data;
+	module = gsurf_module_manager_get_module(manager, "site_styles");
+	if (app == NULL || module == NULL || !gsurf_module_is_active(module))
+		return G_SOURCE_REMOVE;
+	windows = gsurf_application_get_windows(app);
+	for (i = 0; windows != NULL && i < windows->len; i++) {
+		views = gsurf_window_get_views((GsurfWindow *)g_ptr_array_index(windows, i));
+		for (j = 0; views != NULL && j < views->len; j++)
+			gsurf_script_injector_inject(GSURF_SCRIPT_INJECTOR(module),
+				(GsurfView *)g_ptr_array_index(views, j), NULL);
+	}
+	return G_SOURCE_REMOVE;
+}
+#endif /* !GSURF_CHECK_VERSION(0, 11, 1) */
+
 static void
 configure_modules(
 	GsurfModuleConfigs	*m
@@ -314,6 +351,11 @@ configure_modules(
 
 		rule = gsurf_site_styles_config_rule_new("https://*.x.com/*");
 		SET(rule->file, "~/.config/gsurf/styles/x.com.css");
+		g_ptr_array_add(m->site_styles.rules, rule);
+
+		/* Catppuccin Mocha; every language and the mobile site */
+		rule = gsurf_site_styles_config_rule_new("https://*.wikipedia.org/*");
+		SET(rule->file, "~/.config/gsurf/styles/wikipedia.css");
 		g_ptr_array_add(m->site_styles.rules, rule);
 	}
 }
@@ -668,6 +710,9 @@ gsurf_config_init(void)
 	/* ===== Modules ===== */
 #if GSURF_CHECK_VERSION(0, 8, 0)
 	configure_modules(&config->modules);
+#if !GSURF_CHECK_VERSION(0, 11, 1)
+	g_idle_add_full(G_PRIORITY_HIGH, style_restored_tabs, NULL, NULL);
+#endif
 	return TRUE;
 #else
 	/* Propagate module-config failures instead of accepting a partial config. */
