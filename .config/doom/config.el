@@ -1032,7 +1032,7 @@ compositor seat."
 (load! "+mu4e")
 (load! "+nano-mu4e")     ;; NΛNO thread-centric headers view (SPC m N)
 
-(load! "+ement")          ;; Matrix client
+(when IS-CMACS (load! "+cmacs-lattice")) ;; Matrix client (SPC M M)
 (load! "+emms")           ;; EMMS / MPD music client
 (load! "+jira")           ;; Jira issues + detail views
 
@@ -1274,7 +1274,7 @@ compositor seat."
 
 ;;; monday.com client (GraphQL API).  Lives under `SPC o' ("open")
 ;;; next to jira and the other launch-style commands, freeing `SPC M'
-;;; for the ement Matrix prefix.  Deferred via `:commands' — first
+;;; for the Matrix prefix.  Deferred via `:commands' — first
 ;;; `SPC o M' press loads the package.
 (use-package! monday
   :defer t

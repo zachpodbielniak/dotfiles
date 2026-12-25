@@ -135,10 +135,6 @@
   :recipe (:host github :repo "org-roam/org-roam-ui"
            :files ("*.el" "out")))
 
-;; Matrix chat client (native Emacs, E2EE via pantalaimon)
-(package! ement
-  :recipe (:host github :repo "alphapapa/ement.el"))
-
 ;; MPD client (music player daemon)
 (package! emms)
 
