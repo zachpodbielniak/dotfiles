@@ -234,7 +234,14 @@
 (package! yeetube)
 
 ;; Jellyfin client via EMMS + mpv: browse movies, shows, music, playlists.
-;; Not on MELPA — install direct from GitHub.
+;; Not on MELPA — install direct from GitHub.  Its dependencies `jellyfin' (API
+;; client) and `mpv-canvas' (video inside Emacs 32+) aren't on MELPA either, so
+;; their recipes must be declared before it.
+(package! jellyfin
+  :recipe (:host github :repo "emacs-os/jellyfin.el"))
+(package! mpv-canvas
+  :recipe (:host github :repo "emacs-os/mpv-canvas"
+           :files ("*.el" "native/*.c" "native/Makefile")))
 (package! jellyfin-emms-mpv
   :recipe (:host github :repo "emacs-os/jellyfin-emms-mpv.el"))
 
