@@ -35,6 +35,7 @@
 ;;   - Multi-monitor physical layout via `cmacs-gowl-setup-monitors'.
 ;;     A single Emacs frame is kept regardless of monitor count.
 ;;   - On mob-zach only, the PCsensor fishing pedal (see below).
+;;   - On hb-zach only, the bar's centre widgets sit right of the notch.
 ;;   - Personal gabbrev matches (`cmacs-gowl-gabbrev-define'), after
 ;;     `gowl-start' has loaded the module.  A later define replaces
 ;;     the same trigger.
@@ -253,6 +254,22 @@ Matching windows also get no blur, shadow or open/close animation.")
   ;; cmacs-gowl-mode enables the bar itself, so nothing is needed to
   ;; turn it on.
   ;; ---------------------------------------------------------------
+
+  ;; hb-zach is a MacBook Air with `appledrm.show_notch=1', so the top
+  ;; bar runs behind the camera notch and would hide the clock.  Anchor
+  ;; a notch-wide spacer at dead centre and pack the shipped centre
+  ;; widgets to its right; raise the number to push them further.
+  ;; These are the bar's amendment keys, so the shipped layout survives.
+  ;; Removing before adding keeps a config reload from duplicating them,
+  ;; and adding to the centre drops the anchor, hence setting it again.
+  (when (equal (system-name) "hb-zach")
+    (let* ((notch "spacer:360")
+           (widgets (concat notch " screenshot recorder toggle:caffeine"
+                            " clock weather")))
+      (cmacs-gowl-bar-configure-top
+       `(("widgets-center-remove" . ,widgets)
+         ("widgets-center-add"    . ,widgets)
+         ("center-anchor"         . ,notch)))))
 
   ;; Notifications also appear as on-screen cards over the bar, above
   ;; fullscreen windows.  The Org history buffer is still the record;
