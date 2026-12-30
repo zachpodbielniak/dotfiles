@@ -262,7 +262,11 @@ Matching windows also get no blur, shadow or open/close animation.")
   ;; These are the bar's amendment keys, so the shipped layout survives.
   ;; Removing before adding keeps a config reload from duplicating them,
   ;; and adding to the centre drops the anchor, hence setting it again.
-  (when (equal (system-name) "hb-zach")
+  ;; Called from `doom-after-init-hook' below: `cmacs-gowl' is not loaded
+  ;; yet at this point, and `cmacs-gowl-mode' amends the bar itself.
+  (defun +gowl-bar-clear-notch ()
+    "Move the top bar's centre widgets to the right of the camera notch."
+    (interactive)
     (let* ((notch "spacer:360")
            (widgets (concat notch " screenshot recorder toggle:caffeine"
                             " clock weather")))
@@ -339,6 +343,9 @@ window-state transitions."
               ;; there's a provider to receive the data.
               (when (fboundp 'cmacs-gowl-mode)
                 (cmacs-gowl-mode 1))
+              ;; After the mode, which loads `cmacs-gowl' and sets up the bar.
+              (when (equal (system-name) "hb-zach")
+                (+gowl-bar-clear-notch))
               ;; Multi-monitor: position monitors to match physical layout.
               ;; Only runs when more than one monitor is connected.  A single
               ;; Emacs frame is kept regardless of monitor count.
